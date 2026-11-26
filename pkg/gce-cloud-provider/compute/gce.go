@@ -24,6 +24,8 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -134,7 +136,8 @@ type CloudProvider struct {
 	project        string
 	zone           string
 
-	zonesCache map[string][]string
+	zonesCacheMu sync.RWMutex
+	zonesCache   map[string][]string
 
 	waitForAttachConfig WaitForAttachConfig
 
@@ -182,6 +185,117 @@ type ConfigGlobal struct {
 	Zone      string `gcfg:"zone"`
 }
 
+var (
+	metadataOnGCE            = metadata.OnGCEWithContext
+	metadataGet              = metadata.GetWithContext
+	metadataProjectID        = metadata.ProjectIDWithContext
+	metadataNumericProjectID = metadata.NumericProjectIDWithContext
+	metadataZone             = metadata.ZoneWithContext
+)
+
+// ReadProjectAndZone resolves host project ID, numeric project ID (0 when
+// unavailable), zone, and universe domain without constructing a Compute client.
+func ReadProjectAndZone(ctx context.Context, configPath string) (projectID string, projectNumber int64, zone, universeDomain string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	configFile, err := readConfig(configPath)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	projectFromMetadata := configFile == nil || configFile.Global.ProjectId == ""
+	projectID, zone, err = getProjectAndZone(ctx, configFile)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	projectNumber, err = resolveHostProjectNumber(ctx, projectID, projectFromMetadata)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	universeDomain, err = resolveUniverseDomain(ctx, configFile)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	return projectID, projectNumber, zone, universeDomain, nil
+}
+
+func resolveHostProjectNumber(ctx context.Context, projectID string, projectFromMetadata bool) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !projectFromMetadata && !metadataOnGCE(ctx) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if !projectFromMetadata {
+		metaProjectID, err := metadataProjectID(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			return 0, nil
+		}
+		if !strings.EqualFold(strings.TrimSpace(metaProjectID), strings.TrimSpace(projectID)) {
+			return 0, nil
+		}
+	}
+	numStr, err := metadataNumericProjectID(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		var notDefined metadata.NotDefinedError
+		if errors.As(err, &notDefined) {
+			return 0, nil
+		}
+		klog.V(4).Infof("Could not read host numeric project ID from metadata server: %v", err)
+		return 0, nil
+	}
+	num, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64)
+	if err != nil || num <= 0 {
+		return 0, nil
+	}
+	return num, nil
+}
+
+func resolveUniverseDomain(ctx context.Context, configFile *ConfigFile) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	useAltToken := configFile != nil && configFile.Global.TokenURL != "" && configFile.Global.TokenURL != "nil"
+	if !useAltToken {
+		if creds, err := google.FindDefaultCredentials(ctx, compute.CloudPlatformScope, compute.ComputeScope); err == nil {
+			ud, err := creds.GetUniverseDomain()
+			if err != nil {
+				return "", fmt.Errorf("failed to get universe domain: %w", err)
+			}
+			return strings.TrimSpace(ud), nil
+		} else if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	if metadataOnGCE(ctx) {
+		ud, err := metadataGet(ctx, "universe/universe-domain")
+		if err != nil {
+			var notDefined metadata.NotDefinedError
+			if errors.As(err, &notDefined) {
+				return "", nil
+			}
+			return "", fmt.Errorf("failed to read universe domain from metadata server: %w", err)
+		}
+		return strings.TrimSpace(ud), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
 func CreateCloudProvider(ctx context.Context, vendorVersion string, configPath string, computeEndpoint *url.URL, computeEnvironment Environment, waitForAttachConfig WaitForAttachConfig, listInstancesConfig ListInstancesConfig, multiTenancyEnabled bool, failCloseOnAuthError bool) (*CloudProvider, error) {
 	configFile, err := readConfig(configPath)
 	if err != nil {
@@ -215,7 +329,7 @@ func CreateCloudProvider(ctx context.Context, vendorVersion string, configPath s
 	}
 	klog.Infof("Compute endpoint for Alpha version: %s", alphasvc.BasePath)
 
-	project, zone, err := getProjectAndZone(configFile)
+	project, zone, err := getProjectAndZone(ctx, configFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed getting Project and Zone: %w", err)
 	}
@@ -399,21 +513,29 @@ func createCloudService(ctx context.Context, vendorVersion string, credsJSON []b
 	return service, nil
 }
 
+func computeEndpointOptions(computeEndpoint *url.URL, computeEnvironment Environment, computeVersion GCEAPIVersion, universeDomain string) []option.ClientOption {
+	var opts []option.ClientOption
+	if universeDomain != "" {
+		opts = append(opts, option.WithUniverseDomain(universeDomain))
+	}
+	if computeEndpoint != nil {
+		// Shallow-copy *url.URL so setting Path for v1/beta/alpha does not
+		// mutate a caller-shared endpoint URL.
+		endpointCopy := *computeEndpoint
+		endpointCopy.Path = constructComputeEndpointPath(computeEnvironment, computeVersion)
+		endpointCopy.RawPath = ""
+		opts = append(opts, option.WithEndpoint(endpointCopy.String()))
+	}
+	return opts
+}
+
 func getComputeVersion(ctx context.Context, credsJSON []byte, tokenSource oauth2.TokenSource, computeEndpoint *url.URL, computeEnvironment Environment, computeVersion GCEAPIVersion, timeout time.Duration, universeDomain string) ([]option.ClientOption, error) {
 	computeOpts, err := authOpts(ctx, credsJSON, tokenSource, timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	if universeDomain != "" {
-		computeOpts = append(computeOpts, option.WithUniverseDomain(universeDomain))
-	}
-	if computeEndpoint != nil {
-		computeEnvironmentSuffix := constructComputeEndpointPath(computeEnvironment, computeVersion)
-		computeEndpoint.Path = computeEnvironmentSuffix
-		endpoint := computeEndpoint.String()
-		computeOpts = append(computeOpts, option.WithEndpoint(endpoint))
-	}
+	computeOpts = append(computeOpts, computeEndpointOptions(computeEndpoint, computeEnvironment, computeVersion, universeDomain)...)
 	return computeOpts, nil
 }
 
@@ -451,7 +573,41 @@ func createTagBindingsClient(ctx context.Context, credsJSON []byte, tokenSource 
 	return rscmgr.NewTagBindingsRESTClient(ctx, opts...)
 }
 
+var defaultBaseTransport = sync.OnceValue(func() *http.Transport {
+	// Shared unexported transport pool with ResponseHeaderTimeout so hung GCE
+	// reads fail fast and release volume locks without leaking sockets.
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+})
+
+func newOAuthHTTPClient(tokenSource oauth2.TokenSource) (*http.Client, error) {
+	if tokenSource == nil {
+		return nil, errors.New("tokenSource must not be nil")
+	}
+	return &http.Client{
+		Transport: &oauth2.Transport{
+			Source: oauth2.ReuseTokenSource(nil, tokenSource),
+			Base:   defaultBaseTransport(),
+		},
+	}, nil
+}
+
 func newOauthClient(ctx context.Context, tokenSource oauth2.TokenSource, timeout time.Duration) (*http.Client, error) {
+	if tokenSource == nil {
+		return nil, errors.New("tokenSource must not be nil")
+	}
 	if err := wait.PollImmediate(5*time.Second, timeout, func() (bool, error) {
 		if _, err := tokenSource.Token(); err != nil {
 			klog.Errorf("error fetching initial token: %v", err.Error())
@@ -462,36 +618,18 @@ func newOauthClient(ctx context.Context, tokenSource oauth2.TokenSource, timeout
 		return nil, err
 	}
 
-	// Configure custom transport with ResponseHeaderTimeout to ensure hung GCE API
-	// socket reads fail fast and release driver volume locks.
-	baseTransport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-	}
-
-	customClient := &http.Client{
-		Transport: baseTransport,
-	}
-
-	ctxWithClient := context.WithValue(ctx, oauth2.HTTPClient, customClient)
-	return oauth2.NewClient(ctxWithClient, tokenSource), nil
+	return newOAuthHTTPClient(tokenSource)
 }
 
-func getProjectAndZone(config *ConfigFile) (string, string, error) {
+func getProjectAndZone(ctx context.Context, config *ConfigFile) (string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var err error
 
 	var zone string
 	if config == nil || config.Global.Zone == "" {
-		zone, err = metadata.Zone()
+		zone, err = metadataZone(ctx)
 		if err != nil {
 			return "", "", err
 		}
@@ -503,10 +641,7 @@ func getProjectAndZone(config *ConfigFile) (string, string, error) {
 
 	var projectID string
 	if config == nil || config.Global.ProjectId == "" {
-		// Project ID is not available from the local GCE cloud provider config file.
-		// This could happen if the driver is not running in the master VM.
-		// Defaulting to project ID from the Metadata server.
-		projectID, err = metadata.ProjectID()
+		projectID, err = metadataProjectID(ctx)
 		if err != nil {
 			return "", "", err
 		}

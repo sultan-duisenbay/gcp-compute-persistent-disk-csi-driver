@@ -15,10 +15,13 @@ limitations under the License.
 package gceGCEDriver
 
 import (
+	"context"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
+	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"k8s.io/apimachinery/pkg/util/wait"
 	gce "sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/gce-cloud-provider/compute"
 )
@@ -77,4 +80,68 @@ func initGCEDriverWithCloudProvider(t *testing.T, cloudProvider gce.GCECompute, 
 		t.Fatalf("Failed to setup GCE Driver: %v", err)
 	}
 	return gceDriver
+}
+
+type recordingGRPCServer struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *recordingGRPCServer) record(ev string) {
+	r.mu.Lock()
+	r.events = append(r.events, ev)
+	r.mu.Unlock()
+}
+
+func (r *recordingGRPCServer) Start(string, csi.IdentityServer, csi.ControllerServer, csi.NodeServer) {
+}
+func (r *recordingGRPCServer) Wait()      {}
+func (r *recordingGRPCServer) Stop()      { r.record("stop") }
+func (r *recordingGRPCServer) ForceStop() { r.record("force-stop") }
+
+type stubOverrideControllerServer struct {
+	csi.UnimplementedControllerServer
+}
+
+func (*stubOverrideControllerServer) ControllerGetCapabilities(context.Context, *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
+	return &csi.ControllerGetCapabilitiesResponse{}, nil
+}
+
+func TestGCEDriverOverrideAndShutdownHook(t *testing.T) {
+	cp, err := gce.CreateFakeCloudProvider("proj-a", "us-central1-a", nil)
+	if err != nil {
+		t.Fatalf("CreateFakeCloudProvider: %v", err)
+	}
+	cs := controllerServerForTest(cp, nil)
+	if cs.volumeLocks == nil || cs.errorBackoff == nil || cs.snapshotTokens == nil {
+		t.Fatalf("expected non-nil defaults when args is nil")
+	}
+
+	drv := GetGCEDriver()
+	if drv.activeControllerServer() != nil {
+		t.Fatalf("expected untyped nil controller before setup")
+	}
+	if err := drv.SetupGCEDriver(driver, "v-test", nil, nil, nil, cs, nil); err != nil {
+		t.Fatalf("SetupGCEDriver: %v", err)
+	}
+	if len(drv.GetControllerServiceCapabilities()) == 0 {
+		t.Fatalf("expected non-empty controller service capabilities")
+	}
+	if drv.activeControllerServer() != cs {
+		t.Fatalf("expected default activeControllerServer to return cs")
+	}
+
+	override := &stubOverrideControllerServer{}
+	drv.SetControllerServer(override)
+	resp, err := drv.activeControllerServer().ControllerGetCapabilities(context.Background(), &csi.ControllerGetCapabilitiesRequest{})
+	if err != nil || len(resp.GetCapabilities()) != 0 {
+		t.Fatalf("expected override ControllerServer to serve capabilities, got (%v, %v)", resp, err)
+	}
+
+	rec := &recordingGRPCServer{}
+	drv.SetShutdownHook(func() { rec.record("hook") })
+	drv.shutdown(rec)
+	if len(rec.events) != 2 || rec.events[0] != "stop" || rec.events[1] != "hook" {
+		t.Fatalf("shutdown event order = %v, want [stop hook]", rec.events)
+	}
 }

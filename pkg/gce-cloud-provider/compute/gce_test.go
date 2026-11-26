@@ -19,13 +19,21 @@ package gcecloudprovider
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/compute/metadata"
 	"golang.org/x/oauth2"
 
 	"google.golang.org/api/compute/v1"
@@ -300,6 +308,9 @@ func TestNewOauthClient_TransportConfig(t *testing.T) {
 	if baseTransport.MaxIdleConns != 100 {
 		t.Errorf("expected MaxIdleConns to be 100, got %v", baseTransport.MaxIdleConns)
 	}
+	if baseTransport.MaxIdleConnsPerHost != 100 {
+		t.Errorf("expected MaxIdleConnsPerHost to be 100, got %v", baseTransport.MaxIdleConnsPerHost)
+	}
 	if baseTransport.IdleConnTimeout != 90*time.Second {
 		t.Errorf("expected IdleConnTimeout to be 90s, got %v", baseTransport.IdleConnTimeout)
 	}
@@ -312,4 +323,200 @@ func TestNewOauthClient_TransportConfig(t *testing.T) {
 	if baseTransport.DialContext == nil {
 		t.Errorf("expected DialContext to be non-nil")
 	}
+
+	client2, err := newOauthClient(ctx, &mockTokenSource{}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("second newOauthClient error: %v", err)
+	}
+	if client2.Transport.(*oauth2.Transport).Base != baseTransport {
+		t.Errorf("expected newOauthClient instances to share defaultBaseTransport")
+	}
+}
+
+func TestGetComputeVersionDoesNotMutateEndpoint(t *testing.T) {
+	ctx := context.Background()
+	sharedEndpoint := &url.URL{
+		Scheme:  "https",
+		Host:    "compute.googleapis.com",
+		Path:    "/orig/path",
+		RawPath: "/orig%2Fpath",
+	}
+
+	for _, tc := range []struct {
+		version GCEAPIVersion
+		want    string
+	}{
+		{GCEAPIVersionV1, "https://compute.googleapis.com/compute/v1/"},
+		{GCEAPIVersionBeta, "https://compute.googleapis.com/compute/beta/"},
+		{GCEAPIVersionAlpha, "https://compute.googleapis.com/compute/alpha/"},
+	} {
+		opts, err := getComputeVersion(ctx, nil, &mockTokenSource{}, sharedEndpoint, EnvironmentProduction, tc.version, 0, "")
+		if err != nil {
+			t.Fatalf("getComputeVersion(%s) error: %v", tc.version, err)
+		}
+		if sharedEndpoint.Path != "/orig/path" || sharedEndpoint.RawPath != "/orig%2Fpath" {
+			t.Fatalf("getComputeVersion(%s) mutated caller endpoint to Path=%q RawPath=%q", tc.version, sharedEndpoint.Path, sharedEndpoint.RawPath)
+		}
+		svc, err := compute.NewService(ctx, opts...)
+		if err != nil {
+			t.Fatalf("compute.NewService(%s) error: %v", tc.version, err)
+		}
+		if svc.BasePath != tc.want {
+			t.Errorf("version %s BasePath = %q; want %q", tc.version, svc.BasePath, tc.want)
+		}
+	}
+}
+
+func TestReadProjectAndZone(t *testing.T) {
+	dir := t.TempDir()
+	gceConf := filepath.Join(dir, "gce.conf")
+	if err := os.WriteFile(gceConf, []byte("[global]\nproject-id = test-host-proj\nzone = us-central1-a\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile gce.conf: %v", err)
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	credsFile := filepath.Join(dir, "creds.json")
+	credsBytes, err := json.Marshal(map[string]string{
+		"type":            "service_account",
+		"client_email":    "test@test-host-proj.iam.gserviceaccount.com",
+		"private_key":     string(pemBytes),
+		"token_uri":       "https://oauth2.example.universe/token",
+		"universe_domain": "example.universe",
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if err := os.WriteFile(credsFile, credsBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile creds.json: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credsFile)
+
+	proj, projNum, z, ud, err := ReadProjectAndZone(context.Background(), gceConf)
+	if err != nil {
+		t.Fatalf("ReadProjectAndZone error: %v", err)
+	}
+	if proj != "test-host-proj" || projNum != 0 || z != "us-central1-a" || ud != "example.universe" {
+		t.Fatalf("ReadProjectAndZone = (%q, %d, %q, %q); want (test-host-proj, 0, us-central1-a, example.universe)", proj, projNum, z, ud)
+	}
+}
+
+func withStubMetadata(
+	t *testing.T,
+	onGCE func(context.Context) bool,
+	get func(context.Context, string) (string, error),
+	projID func(context.Context) (string, error),
+	projNum func(context.Context) (string, error),
+	zoneFn func(context.Context) (string, error),
+) {
+	t.Helper()
+	origOnGCE, origGet, origProjID, origProjNum, origZone :=
+		metadataOnGCE, metadataGet, metadataProjectID, metadataNumericProjectID, metadataZone
+	if onGCE != nil {
+		metadataOnGCE = onGCE
+	}
+	if get != nil {
+		metadataGet = get
+	}
+	if projID != nil {
+		metadataProjectID = projID
+	}
+	if projNum != nil {
+		metadataNumericProjectID = projNum
+	}
+	if zoneFn != nil {
+		metadataZone = zoneFn
+	}
+	t.Cleanup(func() {
+		metadataOnGCE = origOnGCE
+		metadataGet = origGet
+		metadataProjectID = origProjID
+		metadataNumericProjectID = origProjNum
+		metadataZone = origZone
+	})
+}
+
+func TestReadProjectAndZoneMetadataAndErrors(t *testing.T) {
+	dir := t.TempDir()
+	// Use alt token URL so resolveUniverseDomain exercises metadata lookup directly.
+	gceConf := filepath.Join(dir, "gce.conf")
+	if err := os.WriteFile(gceConf, []byte("[global]\ntoken-url = https://alt.example/token\nproject-id = host-proj\nzone = us-central1-a\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile gce.conf: %v", err)
+	}
+
+	t.Run("matching metadata project returns numeric project ID", func(t *testing.T) {
+		withStubMetadata(t,
+			func(context.Context) bool { return true },
+			func(_ context.Context, suffix string) (string, error) {
+				if suffix == "universe/universe-domain" {
+					return "custom.universe\n", nil
+				}
+				return "", metadata.NotDefinedError(suffix)
+			},
+			func(context.Context) (string, error) { return "host-proj", nil },
+			func(context.Context) (string, error) { return "999999", nil },
+			nil,
+		)
+		proj, num, z, ud, err := ReadProjectAndZone(context.Background(), gceConf)
+		if err != nil {
+			t.Fatalf("ReadProjectAndZone error: %v", err)
+		}
+		if proj != "host-proj" || num != 999999 || z != "us-central1-a" || ud != "custom.universe" {
+			t.Fatalf("got (%q, %d, %q, %q), want (host-proj, 999999, us-central1-a, custom.universe)", proj, num, z, ud)
+		}
+	})
+
+	t.Run("mismatched config project does not return VM numeric project ID", func(t *testing.T) {
+		withStubMetadata(t,
+			func(context.Context) bool { return true },
+			func(_ context.Context, suffix string) (string, error) { return "", metadata.NotDefinedError(suffix) },
+			func(context.Context) (string, error) { return "different-vm-proj", nil },
+			func(context.Context) (string, error) { return "777777", nil },
+			nil,
+		)
+		proj, num, z, ud, err := ReadProjectAndZone(context.Background(), gceConf)
+		if err != nil {
+			t.Fatalf("ReadProjectAndZone error: %v", err)
+		}
+		if proj != "host-proj" || num != 0 || z != "us-central1-a" || ud != "" {
+			t.Fatalf("got (%q, %d, %q, %q), want (host-proj, 0, us-central1-a, \"\")", proj, num, z, ud)
+		}
+	})
+
+	t.Run("metadata universe-domain transient failure fails closed", func(t *testing.T) {
+		withStubMetadata(t,
+			func(context.Context) bool { return true },
+			func(context.Context, string) (string, error) { return "", errors.New("metadata 503") },
+			func(context.Context) (string, error) { return "host-proj", nil },
+			func(context.Context) (string, error) { return "999999", nil },
+			nil,
+		)
+		if _, _, _, _, err := ReadProjectAndZone(context.Background(), gceConf); err == nil {
+			t.Fatal("expected error when universe-domain metadata fails with non-NotDefinedError")
+		}
+	})
+
+	t.Run("cancelled context fails closed and propagates to metadata lookups", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		withStubMetadata(t,
+			func(context.Context) bool { return false },
+			nil,
+			func(ctx context.Context) (string, error) { return "", ctx.Err() },
+			nil,
+			func(ctx context.Context) (string, error) { return "", ctx.Err() },
+		)
+		if _, _, _, _, err := ReadProjectAndZone(cancelled, gceConf); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ReadProjectAndZone(cancelled) err = %v, want context.Canceled", err)
+		}
+		if _, _, _, _, err := ReadProjectAndZone(cancelled, ""); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ReadProjectAndZone(cancelled, no config) err = %v, want context.Canceled", err)
+		}
+	})
 }

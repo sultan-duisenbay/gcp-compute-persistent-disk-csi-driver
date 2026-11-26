@@ -16,9 +16,14 @@ package gcecloudprovider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta"
@@ -26,6 +31,7 @@ import (
 	"google.golang.org/api/compute/v1"
 	computev1 "google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"sigs.k8s.io/gcp-compute-persistent-disk-csi-driver/pkg/common"
@@ -768,5 +774,147 @@ func TestGCEErrorReasonPrefersErrorInfo(t *testing.T) {
 	}
 	if got := GCEErrorReason(errors.New("not an API error")); got != "" {
 		t.Errorf("GCEErrorReason = %q; want empty for a non-API error", got)
+	}
+}
+
+func newTestCloudProvider(t *testing.T, srv *httptest.Server, project, zone string) *CloudProvider {
+	t.Helper()
+	svc, err := computev1.NewService(context.Background(),
+		option.WithHTTPClient(srv.Client()),
+		option.WithEndpoint(srv.URL+"/compute/v1/"),
+	)
+	if err != nil {
+		t.Fatalf("computev1.NewService: %v", err)
+	}
+	return &CloudProvider{
+		service:    svc,
+		project:    project,
+		zone:       zone,
+		zonesCache: make(map[string][]string),
+	}
+}
+
+func TestListZonesConcurrentCacheAndEmptyGuard(t *testing.T) {
+	var emptyCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		filter := r.URL.Query().Get("filter")
+		var items []*computev1.Zone
+		switch {
+		case strings.Contains(filter, "us-central1"):
+			items = []*computev1.Zone{{Name: "us-central1-a"}, {Name: "us-central1-b"}}
+		case strings.Contains(filter, "us-east1"):
+			if emptyCalls.Add(1) > 1 {
+				items = []*computev1.Zone{{Name: "us-east1-b"}}
+			}
+		default:
+			items = []*computev1.Zone{{Name: "us-west1-a"}}
+		}
+		_ = json.NewEncoder(w).Encode(&computev1.ZoneList{Items: items})
+	}))
+	defer srv.Close()
+
+	cp := newTestCloudProvider(t, srv, "proj-1", "us-central1-a")
+
+	// Empty zone response must not be cached.
+	firstEmpty, err := cp.ListZones(context.Background(), "us-east1")
+	if err != nil || len(firstEmpty) != 0 {
+		t.Fatalf("first ListZones(us-east1) = (%v, %v); want empty, nil", firstEmpty, err)
+	}
+	secondNonEmpty, err := cp.ListZones(context.Background(), "us-east1")
+	if err != nil || len(secondNonEmpty) != 1 || secondNonEmpty[0] != "us-east1-b" {
+		t.Fatalf("second ListZones(us-east1) = (%v, %v); want [us-east1-b], nil", secondNonEmpty, err)
+	}
+
+	// Cancelled context is propagated to Zones.List.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := cp.ListZones(cancelledCtx, "europe-west1"); err == nil {
+		t.Fatal("ListZones with cancelled context succeeded; want error")
+	}
+
+	var wg sync.WaitGroup
+	regions := []string{"us-central1", "us-west1"}
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(reg string) {
+			defer wg.Done()
+			zones, err := cp.ListZones(context.Background(), reg)
+			if err != nil {
+				t.Errorf("ListZones(%s) error: %v", reg, err)
+				return
+			}
+			if len(zones) == 0 {
+				t.Errorf("ListZones(%s) returned empty slice", reg)
+				return
+			}
+			zones[0] = "mutated"
+		}(regions[i%len(regions)])
+	}
+	wg.Wait()
+
+	got, err := cp.ListZones(context.Background(), "us-central1")
+	if err != nil {
+		t.Fatalf("ListZones after concurrent mutations: %v", err)
+	}
+	if len(got) != 2 || got[0] != "us-central1-a" || got[1] != "us-central1-b" {
+		t.Fatalf("cached zones = %v; want [us-central1-a us-central1-b]", got)
+	}
+}
+
+func TestDeleteImageUsesPassedProject(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&computev1.Operation{
+			Name:   "op-delete-img",
+			Status: "DONE",
+		})
+	}))
+	defer srv.Close()
+
+	cp := newTestCloudProvider(t, srv, "host-project", "us-central1-a")
+	if err := cp.DeleteImage(context.Background(), "tenant-project", "img-1"); err != nil {
+		t.Fatalf("DeleteImage error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) == 0 {
+		t.Fatalf("expected HTTP requests for DeleteImage, got none")
+	}
+	wantDelete := "DELETE /compute/v1/projects/tenant-project/global/images/img-1"
+	if paths[0] != wantDelete {
+		t.Fatalf("first request = %q; want %q (all requests: %v)", paths[0], wantDelete, paths)
+	}
+	for _, p := range paths {
+		if strings.Contains(p, "host-project") {
+			t.Errorf("request %q unexpectedly targeted cloud.project instead of passed project", p)
+		}
+	}
+}
+
+func TestListDisksAndInstancesPropagateContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer srv.Close()
+
+	cp := newTestCloudProvider(t, srv, "proj-1", "us-central1-a")
+	cp.zonesCache["us-central1"] = []string{"us-central1-a"}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, _, err := cp.ListDisks(cancelledCtx, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("ListDisks(cancelled) err = %v; want context.Canceled", err)
+	}
+	if _, _, err := cp.ListInstances(cancelledCtx, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("ListInstances(cancelled) err = %v; want context.Canceled", err)
 	}
 }
